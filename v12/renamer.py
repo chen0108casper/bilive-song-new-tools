@@ -18,13 +18,15 @@ class FileRenamer:
             name = name.replace(c, '_')
         return name.strip()
 
-    def rename(self, matched_results: list, output_dir: str) -> int:
+    def rename(self, matched_results: list, output_dir: str,
+               suffix: str = "") -> int:
         """
         根据匹配结果重命名文件
 
         Args:
             matched_results: 匹配结果列表
             output_dir: 文件所在目录
+            suffix: [DSH patch] 追加到扩展名之前的后缀，例如「（翻唱：谭思慧）」
 
         Returns:
             成功重命名的文件数
@@ -56,6 +58,10 @@ class FileRenamer:
                 time_suffix = ext
 
             new_filename = f"{song_name}{time_suffix}"
+            # [DSH patch] 统一追加翻唱署名，已存在则不重复加
+            if suffix and suffix not in new_filename:
+                stem2, ext2 = os.path.splitext(new_filename)
+                new_filename = f"{stem2}{suffix}{ext2}"
             new_path = os.path.join(output_dir, new_filename)
 
             # 避免重名

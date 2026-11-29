@@ -58,17 +58,29 @@ class LyricsMatcher:
         return self._songs
 
     def _preprocess_text(self, text: str) -> str:
-        """预处理文本：分词、去停用词"""
+        """[DSH patch] 预处理文本：中文用字符 bigram，英文用单词
+
+        原实现依赖 jieba 分词。改为字符 bigram 有两个好处：
+          1. 不依赖 jieba（本机 jieba 的 finalseg 目录 ACL 损坏，装不上）；
+          2. 对"识别结果有错字/漏字"的场景更鲁棒——bigram 只要相邻两字对得上就能贡献分数。
+        """
         if not text:
             return ""
 
-        import jieba
-
         text = text.lower()
-        text = re.sub(r'[^\w\s]', ' ', text)
-        words = jieba.cut(text)
-        filtered = [w for w in words if w.strip() and len(w) > 1 and w not in STOP_WORDS]
-        return ' '.join(filtered)
+        text = re.sub(r'[^\w\u4e00-\u9fff]+', ' ', text)
+
+        tokens = []
+        # 英文/数字单词
+        tokens += re.findall(r'[a-z0-9]{2,}', text)
+        # 中文连续片段 -> 字符 bigram（单字片段保留单字）
+        for run in re.findall(r'[\u4e00-\u9fff]+', text):
+            if len(run) == 1:
+                tokens.append(run)
+            else:
+                tokens.extend(run[i:i + 2] for i in range(len(run) - 1))
+        # 过滤停用词/纯标点
+        return ' '.join(t for t in tokens if t.strip() and t not in STOP_WORDS)
 
     def _build_tfidf_matrix(self):
         """构建TF-IDF矩阵"""

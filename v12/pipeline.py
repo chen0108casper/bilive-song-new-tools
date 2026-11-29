@@ -27,6 +27,15 @@ def _load_json(path: str, default=None):
         return default
 
 
+def _module_available(name: str) -> bool:
+    """[DSH patch] 判断可选依赖是否已安装（不触发实际导入的开销）"""
+    import importlib.util
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _setup_numba_cache():
     """设置numba缓存目录，避免sandbox权限问题"""
     cache_dir = os.environ.get('NUMBA_CACHE_DIR')
@@ -174,6 +183,15 @@ class Pipeline:
                 progress['step'] = 2
                 self._save_progress(output_dir, progress)
 
+            # ---------- [DSH patch] 没有可用的语音识别后端时只产出切片 ----------
+            if not self._recognizer_available():
+                self.logger.warning(
+                    "未安装可用的 Whisper 后端，跳过 Step 3/4（只输出切片，不识别歌名）"
+                )
+                self._finish_cut_only(output_dir, progress, segments,
+                                      time.time() - t0)
+                return True
+
             # ---------- Step 3: Whisper转录 ----------
             model_name = self.config.recognizer_config.get('model', 'large-v3-turbo')
             transcript_path = os.path.join(output_dir, f'lyrics_{model_name}.json')
@@ -203,14 +221,20 @@ class Pipeline:
             self.logger.info("\n--- Step 4/4: 歌词匹配+重命名 ---")
 
             matcher = LyricsMatcher(self.config.matcher_config, self.logger)
-            matched_results = matcher.match(transcripts)
+            try:
+                matched_results = matcher.match(transcripts)
+            except (FileNotFoundError, ValueError) as e:
+                # [DSH patch] 没建歌词库时不中断，切片照常可用
+                self.logger.warning(f"歌词库不可用，跳过歌名匹配/改名: {e}")
+                matched_results = []
 
             with open(matched_path, 'w', encoding='utf-8') as f:
                 json.dump(matched_results, f, ensure_ascii=False, indent=2)
 
             # 重命名
             renamer = FileRenamer(self.logger)
-            renamer.rename(matched_results, output_dir)
+            renamer.rename(matched_results, output_dir,
+                           suffix=self.config.get('naming', 'cover_suffix', default=''))
 
             progress['step'] = 4
             progress['completed'] = True
@@ -237,6 +261,37 @@ class Pipeline:
         finally:
             # 确保临时音频文件被清理
             self._cleanup(audio_path)
+
+    def _recognizer_available(self) -> bool:
+        """[DSH patch] 判断配置的识别后端是否已安装"""
+        backend = (self.config.recognizer_config.get('backend') or '').strip()
+        if backend == "faster-whisper":
+            return _module_available("faster_whisper")
+        if backend == "openai-whisper":
+            return _module_available("whisper")
+        return _module_available("faster_whisper") or _module_available("whisper")
+
+    def _finish_cut_only(self, output_dir: str, progress: dict,
+                         segments: list, elapsed: float):
+        """[DSH patch] 只做切片时的收尾：保存进度 + 可选生成报告"""
+        progress['step'] = 2
+        progress['completed'] = True
+        self._save_progress(output_dir, progress)
+
+        if self.config.generate_report:
+            report_path = os.path.join(output_dir, 'report.md')
+            try:
+                ReportGenerator(self.logger).generate(
+                    os.path.basename(output_dir), segments, [], [],
+                    report_path, elapsed
+                )
+            except Exception as e:
+                self.logger.warning(f"报告生成失败: {e}")
+
+        self.logger.info(
+            f"切片完成: {len(segments)} 段，耗时 {elapsed:.1f}s"
+            f"（未做歌名识别）"
+        )
 
     def _extract_audio(self, video_path: str, audio_path: str) -> bool:
         """提取音频"""

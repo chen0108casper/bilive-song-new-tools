@@ -278,6 +278,22 @@ class SingingExtractor:
 
         return float(output)
 
+    def _probe_duration(self, path: str) -> float:
+        """[DSH patch] 读文件时长，失败返回 -1"""
+        ffprobe = find_executable('ffprobe', self.logger)
+        if not ffprobe:
+            return -1.0
+        try:
+            r = subprocess.run(
+                [ffprobe, '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', path],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=_SUBPROCESS_TIMEOUT
+            )
+            return float(r.stdout.strip())
+        except (ValueError, subprocess.TimeoutExpired, OSError):
+            return -1.0
+
     def cut_segments(self, video_path: str, segments: list, output_dir: str) -> list:
         """
         裁切视频片段
@@ -299,10 +315,13 @@ class SingingExtractor:
                     f"{int(seg['duration'])}s.mp4")
             path = os.path.join(output_dir, name)
 
+            # [DSH patch] -ss 放到 -i 之前做输入侧快速定位（大文件不用从头扫），
+            # 用 -t 指定时长，避免 -to 在输入侧 seek 后的时间基准歧义。
             cmd = [
-                ffmpeg, '-y', '-i', video_path,
-                '-ss', str(s), '-to', str(e),
-                '-c', 'copy', path
+                ffmpeg, '-y', '-ss', str(s), '-i', video_path,
+                '-t', str(round(e - s, 3)),
+                '-c', 'copy', '-movflags', '+faststart',
+                '-avoid_negative_ts', 'make_zero', path
             ]
             try:
                 result = subprocess.run(
@@ -314,6 +333,25 @@ class SingingExtractor:
                 continue
 
             if result.returncode == 0:
+                # [DSH patch] 流复制切点会被拉齐到关键帧，时长偏差过大就对该段重编码
+                actual = self._probe_duration(path)
+                if actual > 0 and abs(actual - (e - s)) > 2.5:
+                    self.logger.info(
+                        f"  [{seg['index']:02d}] 流复制偏差 {actual-(e-s):+.1f}s，重编码纠偏"
+                    )
+                    cmd2 = [
+                        ffmpeg, '-y', '-v', 'error', '-ss', str(s), '-i', video_path,
+                        '-t', str(round(e - s, 3)),
+                        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+                        '-c:a', 'aac', '-b:a', '192k',
+                        '-movflags', '+faststart', path
+                    ]
+                    try:
+                        subprocess.run(cmd2, capture_output=True, text=True,
+                                       encoding='utf-8', errors='replace', timeout=7200)
+                    except subprocess.TimeoutExpired:
+                        self.logger.error(f"  [{seg['index']:02d}] 重编码超时")
+                        continue
                 self.logger.info(f"  [{seg['index']:02d}] {name}")
                 cut_files.append(path)
             else:
